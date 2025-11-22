@@ -1,0 +1,134 @@
+<!DOCTYPE html><html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Leitor de Mensagens</title>
+  <style>
+    :root{--bg:#e9e9e9;--btn:#84c341}
+    html,body{height:100%;margin:0}
+    body{
+      display:flex;align-items:center;justify-content:center;
+      background:var(--bg);font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;
+    }
+    #app{display:grid;place-items:center;width:100%;height:100%}
+    button#read{
+      background:var(--btn);border:none;padding:28px 48px;border-radius:18px;
+      font-size:1.25rem;font-weight:600;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,0.15);
+    }
+    #hint{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);font-size:0.9rem;color:#333;opacity:0.9}
+    #toast{position:fixed;top:20px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:10px 14px;border-radius:8px;display:none}
+  </style>
+</head>
+<body>
+  <div id="app">
+    <button id="read">Ler mensagem</button>
+    <div id="toast" role="status" aria-live="polite"></div>
+  </div>
+  <div id="hint">Clique no botão — o site vai ler a mensagem mais recente da área de transferência e em seguida limpará a área de transferência.</div>  <script>
+    // Utilitários
+    const toastEl = document.getElementById('toast');
+    function toast(msg, ms = 2500){
+      toastEl.textContent = msg; toastEl.style.display = 'block';
+      clearTimeout(toast._t); toast._t = setTimeout(()=> toastEl.style.display = 'none', ms);
+    }
+
+    // Regexp para remover metadados de apps (ex: [07/11, 23:02] Edu: )
+    const META_REGEX = /^[0-9]{1,2}\/[^,]{1,3},? ?[0-9:]{4,5}\]\s*[^:]{1,50}:\s*/gm;
+
+    // Divide texto em pedaços <= 200 caracteres sem cortar palavras (limitação prática da TTS pública)
+    function chunkText(text, maxLen = 200){
+      const parts = [];
+      text = text.replace(/\s+/g,' ').trim();
+      while(text.length){
+        if(text.length <= maxLen){ parts.push(text); break }
+        let idx = text.lastIndexOf(' ', maxLen);
+        if(idx === -1) idx = maxLen;
+        parts.push(text.slice(0, idx));
+        text = text.slice(idx).trim();
+      }
+      return parts;
+    }
+
+    // Tenta reproduzir usando Google Translate TTS (público, sem chave)
+    // Se falhar, cai para speechSynthesis do navegador
+    async function playWithGoogleTTS(text){
+      const parts = chunkText(text, 200);
+      for(const p of parts){
+        const url = 'https://translate.google.com/translate_tts?ie=UTF-8&tl=pt-BR&client=tw-ob&q=' + encodeURIComponent(p);
+        await playAudioUrl(url);
+      }
+    }
+
+    function playAudioUrl(url){
+      return new Promise((resolve, reject)=>{
+        const a = new Audio();
+        a.crossOrigin = 'anonymous';
+        a.src = url;
+        a.autoplay = false;
+        a.preload = 'auto';
+        let resolved = false;
+        a.addEventListener('canplaythrough', ()=>{ if(!resolved){ resolved = true; a.play().catch(()=>{}); } });
+        a.addEventListener('ended', ()=>{ resolved = true; resolve(); });
+        a.addEventListener('error', (e)=>{ if(!resolved){ resolved = true; reject(e); } });
+        // Fallback: try to play immediately (alguns navegadores permitem) e resolver quando terminar
+        a.play().catch(()=>{});
+        // safety: se não terminar em 20s, resolve para não travar
+        setTimeout(()=>{ if(!resolved){ resolved = true; resolve(); } }, 20000);
+      });
+    }
+
+    function playWithSpeechSynthesis(text){
+      return new Promise((resolve)=>{
+        const ut = new SpeechSynthesisUtterance(text);
+        ut.lang = 'pt-BR';
+        ut.rate = 1;
+        ut.onend = ()=> resolve();
+        ut.onerror = ()=> resolve();
+        speechSynthesis.cancel();
+        speechSynthesis.speak(ut);
+      });
+    }
+
+    async function readClipboardOnce(){
+      try{
+        // leitura só em contexto seguro (https) e por clique do usuário
+        const raw = await navigator.clipboard.readText();
+        if(!raw || !raw.trim()){ toast('Área de transferência vazia.'); return }
+
+        // limpar metadados conhecidos
+        let cleaned = raw.replace(META_REGEX, '').trim();
+        // algumas versões do WhatsApp colocam o remetente em uma linha separada, remova linhas vazias
+        cleaned = cleaned.split(/\r?\n/).map(l=>l.replace(META_REGEX,'').trim()).filter(l=>l).join('\n');
+
+        if(!cleaned){ toast('Não há texto legível após limpeza.'); // mesmo assim limpa a área de transferência
+          try{ await navigator.clipboard.writeText(''); }catch(e){ }
+          return;
+        }
+
+        toast('Lendo mensagem...');
+
+        // Primeira tentativa: Google Translate TTS público
+        try{
+          await playWithGoogleTTS(cleaned);
+        }catch(e){
+          // se falhar (CORS, bloqueio, rate-limit), usa a síntese do navegador
+          console.warn('Google TTS falhou, usando SpeechSynthesis.', e);
+          await playWithSpeechSynthesis(cleaned);
+        }
+
+        // Depois de ler, limpa a área de transferência (para evitar aglomeração)
+        try{ await navigator.clipboard.writeText(''); }catch(e){ console.warn('Não foi possível limpar a área de transferência:', e); }
+
+        toast('Leitura finalizada — área de transferência limpa.');
+      }catch(err){
+        console.error(err);
+        toast('Erro: não foi possível ler a área de transferência. Verifique permissões e se a página está em HTTPS.');
+      }
+    }
+
+    document.getElementById('read').addEventListener('click', async (e)=>{
+      // botão garante user gesture; executar função
+      await readClipboardOnce();
+    });
+  </script></body>
+</html>
